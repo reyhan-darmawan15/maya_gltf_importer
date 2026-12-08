@@ -52,22 +52,40 @@ def build_cameras(
 
             v_aperture_in = cmds.getAttr(f"{cam_shape}.verticalFilmAperture")
             v_aperture_mm = v_aperture_in * 25.4
-            focal_mm = v_aperture_mm / (2.0 * math.tan(max(yfov, 1e-4) * 0.5))
-            cmds.setAttr(f"{cam_shape}.focalLength", focal_mm)
-            if aspect is not None:
+            focal_mm = v_aperture_mm / (2.0 * math.tan(max(min(yfov, math.pi - 1e-3), 1e-4) * 0.5))
+            if math.isfinite(focal_mm):
+                cmds.setAttr(f"{cam_shape}.focalLength", max(focal_mm, 1.0))
+            if aspect is not None and math.isfinite(float(aspect)) and float(aspect) > 0.0:
                 cmds.setAttr(f"{cam_shape}.horizontalFilmAperture", v_aperture_in * float(aspect))
-            cmds.setAttr(f"{cam_shape}.nearClipPlane", znear * scene_res.effective_scale)
+
+            near_val = max(znear * scene_res.effective_scale, 0.001)
+            if not math.isfinite(near_val):
+                near_val = 0.1
+            near_val = min(near_val, 1e29)
+            cmds.setAttr(f"{cam_shape}.nearClipPlane", near_val)
             if zfar is not None:
-                cmds.setAttr(f"{cam_shape}.farClipPlane", float(zfar) * scene_res.effective_scale)
+                far_val = float(zfar) * scene_res.effective_scale
+                if math.isfinite(far_val):
+                    far_val = min(max(far_val, near_val + 0.001), 1e30)
+                    cmds.setAttr(f"{cam_shape}.farClipPlane", far_val)
         elif cam_type == "orthographic":
             ortho = cam_def.get("orthographic", {})
             xmag = float(ortho.get("xmag", 1.0))
             znear = float(ortho.get("znear", 0.1))
             zfar = float(ortho.get("zfar", 1000.0))
             cmds.setAttr(f"{cam_shape}.orthographic", True)
-            cmds.setAttr(f"{cam_shape}.orthographicWidth", xmag * 2.0 * scene_res.effective_scale)
-            cmds.setAttr(f"{cam_shape}.nearClipPlane", znear * scene_res.effective_scale)
-            cmds.setAttr(f"{cam_shape}.farClipPlane", zfar * scene_res.effective_scale)
+            ortho_w = max(abs(xmag) * 2.0 * scene_res.effective_scale, 1e-4)
+            if math.isfinite(ortho_w):
+                cmds.setAttr(f"{cam_shape}.orthographicWidth", min(ortho_w, 1e30))
+            near_val = max(znear * scene_res.effective_scale, 0.001)
+            if not math.isfinite(near_val):
+                near_val = 0.1
+            near_val = min(near_val, 1e29)
+            cmds.setAttr(f"{cam_shape}.nearClipPlane", near_val)
+            far_val = float(zfar) * scene_res.effective_scale
+            if math.isfinite(far_val):
+                far_val = min(max(far_val, near_val + 0.001), 1e30)
+                cmds.setAttr(f"{cam_shape}.farClipPlane", far_val)
 
     return created
 

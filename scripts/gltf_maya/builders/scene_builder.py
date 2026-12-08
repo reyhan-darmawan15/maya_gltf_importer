@@ -7,11 +7,10 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set
 
 import maya.api.OpenMaya as om2
-import maya.cmds as cmds
 
 from ..core.types import GLTFDocument
 from ..options import ImportOptions
-from .utils import dag_full_path, gltf_matrix_to_maya, sanitize_maya_name
+from .utils import gltf_matrix_to_maya, sanitize_maya_name
 
 
 @dataclass
@@ -27,7 +26,7 @@ class SceneBuildResult:
         mobj = self.node_mobjs.get(node_idx)
         if mobj is None or mobj.isNull():
             return None
-        return dag_full_path(mobj)
+        return om2.MDagPath.getAPathTo(mobj).fullPathName()
 
 
 def build_scene_hierarchy(
@@ -79,7 +78,6 @@ def build_scene_hierarchy(
 def _select_scene_roots(doc: GLTFDocument, scene_index_override: Optional[int]) -> List[int]:
     scenes = doc.scenes
     if not scenes:
-        # Per glTF 2.0 spec, if no scenes exist, find orphan root nodes if any.
         all_children: Set[int] = set()
         for node in doc.nodes:
             for c in node.get("children", []):
@@ -110,24 +108,24 @@ def _build_node_recursive(
     is_joint = node_idx in result.joint_indices
 
     if is_joint:
-        parent_arg = dag_full_path(parent_mobj) if parent_mobj is not None else None
-        if parent_arg:
-            cmds.select(parent_arg, replace=True)
-        else:
-            cmds.select(clear=True)
-        joint_path = cmds.joint(name=node_name)
-        sel = om2.MSelectionList()
-        sel.add(joint_path)
-        mobj = sel.getDependNode(0)
+        fn_dag = om2.MFnDagNode()
+        mobj = (
+            fn_dag.create("joint", node_name, parent_mobj)
+            if parent_mobj is not None
+            else fn_dag.create("joint", node_name)
+        )
         # Disable segmentScaleCompensate so glTF hierarchical scaling matches matrix multiply.
-        if cmds.attributeQuery("segmentScaleCompensate", node=joint_path, exists=True):
-            cmds.setAttr(f"{joint_path}.segmentScaleCompensate", False)
+        fn_dep = om2.MFnDependencyNode(mobj)
+        if fn_dep.hasAttribute("segmentScaleCompensate"):
+            fn_dep.findPlug("segmentScaleCompensate", False).setBool(False)
     else:
         fn_xf = om2.MFnTransform()
         mobj = fn_xf.create(parent_mobj) if parent_mobj is not None else fn_xf.create()
         fn_xf.setName(node_name)
 
     _apply_node_transform(
+        doc=doc,
+        node_idx=node_idx,
         mobj=mobj,
         node_def=node_def,
         scale_factor=result.effective_scale,
@@ -149,6 +147,8 @@ def _build_node_recursive(
 
 
 def _apply_node_transform(
+    doc: GLTFDocument,
+    node_idx: int,
     mobj: om2.MObject,
     node_def: dict,
     scale_factor: float,
@@ -157,7 +157,13 @@ def _apply_node_transform(
     fn_xf = om2.MFnTransform(mobj)
 
     if "matrix" in node_def:
-        maya_mat = gltf_matrix_to_maya(node_def["matrix"], scale_factor=scale_factor)
+        raw_mat = [float(v) for v in node_def["matrix"]]
+        if len(raw_mat) != 16 or not all(math.isfinite(v) for v in raw_mat):
+            doc.warnings.append(
+                f"Node {node_idx} has invalid or non-finite transform matrix; using identity."
+            )
+            return
+        maya_mat = gltf_matrix_to_maya(raw_mat, scale_factor=scale_factor)
         if rotate_z_up:
             rot_x = om2.MEulerRotation(math.radians(90.0), 0.0, 0.0).asMatrix()
             maya_mat = maya_mat * rot_x
@@ -169,9 +175,15 @@ def _apply_node_transform(
     rotation = node_def.get("rotation", [0.0, 0.0, 0.0, 1.0])
     scale = node_def.get("scale", [1.0, 1.0, 1.0])
 
-    tx, ty, tz = (float(v) * scale_factor for v in translation)
-    qx, qy, qz, qw = (float(v) for v in rotation)
-    sx, sy, sz = (float(v) for v in scale)
+    tx, ty, tz = (_finite_or(float(v) * scale_factor, 0.0) for v in translation)
+    qx, qy, qz, qw = (_finite_or(float(v), d) for v, d in zip(rotation, (0.0, 0.0, 0.0, 1.0)))
+    sx, sy, sz = (_finite_or(float(v), 1.0) for v in scale)
+
+    q_len = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if q_len > 1e-12:
+        qx, qy, qz, qw = qx / q_len, qy / q_len, qz / q_len, qw / q_len
+    else:
+        qx, qy, qz, qw = 0.0, 0.0, 0.0, 1.0
 
     quat = om2.MQuaternion(qx, qy, qz, qw)
     t_vec = om2.MVector(tx, ty, tz)
@@ -184,3 +196,7 @@ def _apply_node_transform(
     fn_xf.setTranslation(t_vec, om2.MSpace.kTransform)
     fn_xf.setRotation(quat, om2.MSpace.kTransform)
     fn_xf.setScale([sx, sy, sz])
+
+
+def _finite_or(val: float, default: float) -> float:
+    return val if math.isfinite(val) else default

@@ -237,6 +237,104 @@ class TestMayaGLTFPlugin(unittest.TestCase):
             self.assertAlmostEqual(cmds.getAttr("MatrixNode.rotateY"), 90.0, places=2)
             self.assertAlmostEqual(cmds.getAttr("LinearRotNode.rotateY"), 90.0, places=2)
 
+    def test_large_scale_and_crash_guards(self) -> None:
+        """Verify chunked skinning (>8192 verts), large spatial scale, out-of-bounds indices, and tiny camera znear."""
+        import struct
+        import numpy as np
+        from tests.fixtures import BinBuilder, pack_glb
+
+        bb = BinBuilder()
+        n_verts = 10000  # > _WEIGHT_CHUNK_SIZE (8192) to exercise multi-chunk setWeights
+        n_tris = 4000
+        pos = np.zeros((n_verts, 3), dtype=np.float32)
+        pos[:, 0] = np.arange(n_verts, dtype=np.float32) * 100.0
+        pos[:, 1] = (np.arange(n_verts, dtype=np.float32) % 3) * 100.0
+        # Inject a NaN vertex position to verify non-finite sanitization
+        pos[5, 2] = float("nan")
+
+        idx = np.zeros((n_tris, 3), dtype=np.uint32)
+        base = np.arange(n_tris, dtype=np.uint32) * 2
+        idx[:, 0] = base % n_verts
+        idx[:, 1] = (base + 1) % n_verts
+        idx[:, 2] = (base + 2) % n_verts
+        # Inject an out-of-range vertex index that previously caused a C++ crash in MFnMesh.create
+        idx[0, 2] = n_verts + 500
+
+        j0 = np.zeros((n_verts, 4), dtype=np.uint8)
+        j0[:, 1] = 1
+        w0 = np.zeros((n_verts, 4), dtype=np.float32)
+        w0[:, 0] = 0.25
+        w0[:, 1] = 0.75
+
+        ibm = np.broadcast_to(np.eye(4, dtype=np.float32), (3, 4, 4)).copy()
+
+        bv_p = bb.add_view(pos.tobytes(), target=34962)
+        bv_i = bb.add_view(idx.reshape(-1).tobytes(), target=34963)
+        bv_j = bb.add_view(j0.tobytes(), target=34962)
+        bv_w = bb.add_view(w0.tobytes(), target=34962)
+        bv_ibm = bb.add_view(ibm.tobytes())
+
+        gltf = {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1, 3]}],
+            "nodes": [
+                {"name": "BigMeshNode", "mesh": 0, "skin": 0, "scale": [1000.0, 1000.0, 1000.0]},
+                {"name": "persp", "children": [2], "scale": [1e4, 1e4, 1e4]},
+                {"name": "TipBone", "translation": [0.0, 10.0, 0.0]},
+                {"name": "TinyNearCam", "camera": 0},
+            ],
+            "cameras": [
+                {
+                    "name": "ClipCam",
+                    "type": "perspective",
+                    "perspective": {"yfov": 0.8, "znear": 1e-6, "zfar": 1e12},
+                }
+            ],
+            # Intentionally duplicate joint node index 1 to test deduplication
+            "skins": [{"joints": [1, 2, 1], "inverseBindMatrices": 4}],
+            "meshes": [
+                {
+                    "name": "ChunkMesh",
+                    "primitives": [
+                        {
+                            "attributes": {"POSITION": 0, "JOINTS_0": 2, "WEIGHTS_0": 3},
+                            "indices": 1,
+                        }
+                    ],
+                }
+            ],
+            "accessors": [
+                {"bufferView": bv_p, "componentType": 5126, "count": n_verts, "type": "VEC3"},
+                {"bufferView": bv_i, "componentType": 5125, "count": n_tris * 3, "type": "SCALAR"},
+                {"bufferView": bv_j, "componentType": 5121, "count": n_verts, "type": "VEC4"},
+                {"bufferView": bv_w, "componentType": 5126, "count": n_verts, "type": "VEC4"},
+                {"bufferView": bv_ibm, "componentType": 5126, "count": 3, "type": "MAT4"},
+            ],
+            "bufferViews": bb.buffer_views,
+            "buffers": [{"byteLength": len(bb.buf)}],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "large_scale.glb")
+            with open(path, "wb") as f:
+                f.write(pack_glb(gltf, bytes(bb.buf)))
+            cmds.file(
+                path,
+                i=True,
+                type="glTF 2.0",
+                options="scale=1000.0",
+                ignoreVersion=True,
+            )
+
+            meshes = cmds.ls(type="mesh", noIntermediate=True)
+            self.assertEqual(len(meshes), 1)
+            # Out-of-range triangle 0 was skipped, leaving n_tris - 1 faces
+            self.assertEqual(cmds.polyEvaluate(meshes[0], face=True), n_tris - 1)
+            self.assertEqual(len(cmds.ls(type="skinCluster")), 1)
+            cam = [c for c in cmds.ls(type="camera") if "ClipCam" in c][0]
+            self.assertGreaterEqual(cmds.getAttr(f"{cam}.nearClipPlane"), 0.001)
+
 
 if __name__ == "__main__":
     unittest.main()
