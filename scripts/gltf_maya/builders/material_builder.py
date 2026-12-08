@@ -689,7 +689,7 @@ class MaterialBuilder:
 
         tex_dir = self._ensure_textures_dir()
         ext = _detect_image_extension(img_bytes, mime_type)
-        base_name = sanitize_maya_name(img_def.get("name"), f"image_{img_idx}")
+        base_name = sanitize_maya_name(img_def.get("name"), f"image_{img_idx}")[:64]
         out_path = os.path.join(tex_dir, f"{base_name}_{img_idx}{ext}")
         with open(out_path, "wb") as f:
             f.write(img_bytes)

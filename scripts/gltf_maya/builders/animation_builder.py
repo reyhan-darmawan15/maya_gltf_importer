@@ -17,6 +17,7 @@ from .scene_builder import SceneBuildResult
 from .utils import dag_full_path, sanitize_maya_name
 
 _ROT_STEP_SAMPLE_HZ = 24.0
+_MAX_HERMITE_SUBSTEPS = 2400
 
 
 def build_animations(
@@ -62,6 +63,10 @@ def build_animations(
                 samp = samplers[sampler_idx]
                 times = read_accessor(doc, int(samp["input"])).astype(np.float64).reshape(-1)
                 values = read_accessor(doc, int(samp["output"])).astype(np.float64)
+                if not np.all(np.isfinite(times)):
+                    times = np.nan_to_num(times, nan=0.0, posinf=0.0, neginf=0.0)
+                if not np.all(np.isfinite(values)):
+                    values = np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
                 interp = str(samp.get("interpolation", "LINEAR")).upper()
                 sampler_cache[sampler_idx] = (times, values, interp)
 
@@ -77,6 +82,12 @@ def build_animations(
                 continue
 
             if path in ("translation", "scale"):
+                expected = len(times) * 3 if interp == "CUBICSPLINE" else len(times)
+                if len(values) != expected:
+                    doc.warnings.append(
+                        f"Animation {anim_idx} {path} output count {len(values)} != expected {expected}; skipped."
+                    )
+                    continue
                 scale_mult = scene_res.effective_scale if path == "translation" else 1.0
                 attr_prefix = "translate" if path == "translation" else "scale"
                 curves = _apply_vec3_channel(
@@ -90,6 +101,12 @@ def build_animations(
                 created_curves.extend(curves)
 
             elif path == "rotation":
+                expected = len(times) * 3 if interp == "CUBICSPLINE" else len(times)
+                if len(values) != expected:
+                    doc.warnings.append(
+                        f"Animation {anim_idx} rotation output count {len(values)} != expected {expected}; skipped."
+                    )
+                    continue
                 curves = _apply_rotation_channel(
                     node_path=node_path,
                     times=times,
@@ -102,6 +119,16 @@ def build_animations(
             elif path == "weights":
                 for bp in node_blendshapes.get(node_idx, []):
                     if bp.blendshape_node and bp.target_count > 0:
+                        expected = (
+                            len(times) * 3 * bp.target_count
+                            if interp == "CUBICSPLINE"
+                            else len(times) * bp.target_count
+                        )
+                        if values.size != expected:
+                            doc.warnings.append(
+                                f"Animation {anim_idx} weights size {values.size} != expected {expected}; skipped."
+                            )
+                            continue
                         curves = _apply_weights_channel(
                             bs_node=bp.blendshape_node,
                             target_count=bp.target_count,
@@ -350,7 +377,7 @@ def _sample_hermite_1d(
     for i in range(len(times) - 1):
         t0, t1 = float(times[i]), float(times[i + 1])
         dt = t1 - t0
-        steps = max(2, int(math.ceil(dt * _ROT_STEP_SAMPLE_HZ)))
+        steps = min(_MAX_HERMITE_SUBSTEPS, max(2, int(math.ceil(dt * _ROT_STEP_SAMPLE_HZ))))
         for s in range(steps):
             u = s / float(steps)
             u2 = u * u
@@ -384,7 +411,7 @@ def _sample_cubic_quaternion(
         m0 = triplets[i, 2] * dt
         p1 = triplets[i + 1, 1]
         m1 = triplets[i + 1, 0] * dt
-        steps = max(4, int(math.ceil(dt * _ROT_STEP_SAMPLE_HZ)))
+        steps = min(_MAX_HERMITE_SUBSTEPS, max(4, int(math.ceil(dt * _ROT_STEP_SAMPLE_HZ))))
         for s in range(steps):
             u = s / float(steps)
             u2 = u * u

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set
 
 import maya.api.OpenMaya as om2
 import maya.cmds as cmds
@@ -73,8 +73,7 @@ def build_meshes(
         )
 
         # Per glTF 2.0 spec §3.7.3.1, skinned meshes ignore the mesh node's own transform
-        # and deform purely in the world space of the skeleton. Placing skinned mesh transforms
-        # under the import root (or world) with identity transform prevents double-transforms.
+        # and deform purely in the world space of the skeleton.
         default_parent = (
             scene_res.root_mobj
             if (skin_idx is not None or is_joint)
@@ -83,9 +82,6 @@ def build_meshes(
 
         multi_prim = len(primitives) > 1
         for prim_idx, prim_def in enumerate(primitives):
-            # Decide parent transform for this primitive:
-            # - Single unskinned non-joint primitive goes directly under node_mobj.
-            # - Multiple primitives or skinned/joint primitives get dedicated child transform(s).
             if not multi_prim and skin_idx is None and not is_joint:
                 prim_xf_mobj = node_mobj
             else:
@@ -162,6 +158,12 @@ def _build_triangle_primitive(
     if num_verts == 0:
         return None
 
+    if not np.all(np.isfinite(positions)):
+        doc.warnings.append(
+            f"Mesh {mesh_idx} primitive {prim_idx} contains non-finite vertex positions; clamping."
+        )
+        positions = np.nan_to_num(positions, nan=0.0, posinf=0.0, neginf=0.0)
+
     mode = int(prim_def.get("mode", MODE_TRIANGLES))
     if "indices" in prim_def:
         raw_indices = read_accessor(doc, int(prim_def["indices"]), normalize_if_requested=False)
@@ -173,13 +175,23 @@ def _build_triangle_primitive(
     if len(triangles) == 0:
         return None
 
-    # Filter strictly degenerate triangles (repeated vertex index in a face) that Maya rejects.
-    valid_mask = (
+    # Filter BOTH degenerate triangles AND out-of-range indices (which cause C++ crashes in Maya).
+    in_bounds = (
+        (triangles[:, 0] >= 0) & (triangles[:, 0] < num_verts)
+        & (triangles[:, 1] >= 0) & (triangles[:, 1] < num_verts)
+        & (triangles[:, 2] >= 0) & (triangles[:, 2] < num_verts)
+    )
+    non_degenerate = (
         (triangles[:, 0] != triangles[:, 1])
         & (triangles[:, 1] != triangles[:, 2])
         & (triangles[:, 2] != triangles[:, 0])
     )
+    valid_mask = in_bounds & non_degenerate
     if not np.all(valid_mask):
+        if not np.all(in_bounds):
+            doc.warnings.append(
+                f"Mesh {mesh_idx} primitive {prim_idx} had out-of-range triangle indices skipped."
+            )
         triangles = triangles[valid_mask]
         if len(triangles) == 0:
             return None
@@ -188,7 +200,7 @@ def _build_triangle_primitive(
     poly_counts = [3] * num_faces
     poly_connects = triangles.reshape(-1).tolist()
 
-    points = om2.MPointArray([om2.MPoint(float(p[0]), float(p[1]), float(p[2])) for p in positions])
+    points = om2.MPointArray(positions.tolist())
 
     fn_mesh = om2.MFnMesh()
     shape_mobj = fn_mesh.create(points, poly_counts, poly_connects, parent=prim_xf_mobj)
@@ -199,13 +211,17 @@ def _build_triangle_primitive(
     # Normals
     if "NORMAL" in attrs:
         normals = read_accessor(doc, int(attrs["NORMAL"])).astype(np.float64, copy=False)
-        n_vecs = om2.MVectorArray(
-            [om2.MVector(float(n[0]), float(n[1]), float(n[2])) for n in normals]
-        )
+        normals = _fit_vertex_attribute(normals, num_verts, fill=(0.0, 1.0, 0.0))
+        if not np.all(np.isfinite(normals)):
+            normals = np.nan_to_num(normals, nan=0.0, posinf=0.0, neginf=0.0)
+        n_vecs = om2.MVectorArray(normals.tolist())
         fn_mesh.setVertexNormals(n_vecs, list(range(num_verts)))
     else:
         # Per glTF 2.0 spec §3.7.2.1, missing NORMAL requires flat shading.
-        cmds.polySoftEdge(shape_path, angle=0.0, constructionHistory=False)
+        num_edges = fn_mesh.numEdges
+        if num_edges > 0:
+            fn_mesh.setEdgeSmoothings(list(range(num_edges)), [False] * num_edges)
+            fn_mesh.cleanupEdgeSmoothing()
 
     # UVs (TEXCOORD_0 -> map1, TEXCOORD_1 -> TEXCOORD_1, ...; flip V = 1 - V for Maya)
     texcoord_keys = sorted(
@@ -215,6 +231,11 @@ def _build_triangle_primitive(
     for tc_key in texcoord_keys:
         tc_idx = int(tc_key.split("_", 1)[1])
         uvs = read_accessor(doc, int(attrs[tc_key])).astype(np.float32, copy=False)
+        if len(uvs) == 0:
+            continue
+        uvs = _fit_vertex_attribute(uvs, num_verts, fill=(0.0, 0.0))
+        if not np.all(np.isfinite(uvs)):
+            uvs = np.nan_to_num(uvs, nan=0.0, posinf=0.0, neginf=0.0)
         uv_set_name = "map1" if tc_idx == 0 else tc_key
         if tc_idx > 0:
             fn_mesh.createUVSet(uv_set_name)
@@ -230,18 +251,21 @@ def _build_triangle_primitive(
     )
     for col_key in color_keys:
         cols = read_accessor(doc, int(attrs[col_key])).astype(np.float32, copy=False)
+        if len(cols) == 0:
+            continue
         if cols.shape[1] == 3:
             alphas = np.ones((len(cols), 1), dtype=np.float32)
             cols = np.hstack([cols, alphas])
+        cols = _fit_vertex_attribute(cols, num_verts, fill=(1.0, 1.0, 1.0, 1.0))
+        if not np.all(np.isfinite(cols)):
+            cols = np.nan_to_num(cols, nan=1.0, posinf=1.0, neginf=1.0)
         cset_name = f"colorSet{col_key.split('_', 1)[1]}"
         fn_mesh.createColorSet(cset_name, True)
-        m_colors = om2.MColorArray(
-            [om2.MColor((float(c[0]), float(c[1]), float(c[2]), float(c[3]))) for c in cols]
-        )
+        m_colors = om2.MColorArray(cols.tolist())
         fn_mesh.setColors(m_colors, cset_name)
         fn_mesh.assignColors(list(range(num_verts)), cset_name)
 
-    # Morph Targets -> Maya BlendShape
+    # Morph Targets -> Maya BlendShape (direct OpenMaya delta plug injection, zero temp meshes)
     blendshape_node: Optional[str] = None
     targets = prim_def.get("targets", [])
     if options.import_blendshapes and targets:
@@ -249,9 +273,7 @@ def _build_triangle_primitive(
             doc=doc,
             mesh_def=mesh_def,
             node_def=node_def,
-            base_positions=positions,
-            poly_counts=poly_counts,
-            poly_connects=poly_connects,
+            num_verts=num_verts,
             shape_path=shape_path,
             mesh_base_name=f"{mesh_base_name}_prim{prim_idx}",
             targets=targets,
@@ -270,6 +292,8 @@ def _build_triangle_primitive(
             w_arr = read_accessor(
                 doc, int(attrs[f"WEIGHTS_{set_idx}"]), normalize_if_requested=True
             ).astype(np.float64, copy=False)
+            if not np.all(np.isfinite(w_arr)):
+                w_arr = np.nan_to_num(w_arr, nan=0.0, posinf=0.0, neginf=0.0)
             joints_sets.append(np.asarray(j_arr, dtype=np.int32))
             weights_sets.append(w_arr)
             set_idx += 1
@@ -291,6 +315,16 @@ def _build_triangle_primitive(
     )
 
 
+def _fit_vertex_attribute(arr: np.ndarray, num_verts: int, fill: tuple) -> np.ndarray:
+    """Ensure a per-vertex attribute array has exactly `num_verts` rows."""
+    if len(arr) == num_verts:
+        return arr
+    if len(arr) > num_verts:
+        return arr[:num_verts]
+    pad = np.broadcast_to(np.asarray(fill, dtype=arr.dtype), (num_verts - len(arr), len(fill)))
+    return np.vstack([arr, pad])
+
+
 def _indices_to_triangles(indices: np.ndarray, mode: int) -> np.ndarray:
     """Convert raw primitive vertex indices to (N, 3) triangle indices with glTF CCW winding."""
     n = len(indices)
@@ -303,20 +337,23 @@ def _indices_to_triangles(indices: np.ndarray, mode: int) -> np.ndarray:
     if mode == MODE_TRIANGLE_STRIP:
         if n < 3:
             return np.empty((0, 3), dtype=np.int64)
-        tris = []
-        for i in range(n - 2):
-            if i % 2 == 0:
-                tris.append((indices[i], indices[i + 1], indices[i + 2]))
-            else:
-                tris.append((indices[i], indices[i + 2], indices[i + 1]))
-        return np.array(tris, dtype=np.int64)
+        i = np.arange(n - 2, dtype=np.int64)
+        even = (i % 2) == 0
+        tris = np.empty((n - 2, 3), dtype=np.int64)
+        tris[:, 0] = indices[i]
+        tris[:, 1] = np.where(even, indices[i + 1], indices[i + 2])
+        tris[:, 2] = np.where(even, indices[i + 2], indices[i + 1])
+        return tris
 
     if mode == MODE_TRIANGLE_FAN:
         if n < 3:
             return np.empty((0, 3), dtype=np.int64)
-        v0 = indices[0]
-        tris = [(v0, indices[i], indices[i + 1]) for i in range(1, n - 1)]
-        return np.array(tris, dtype=np.int64)
+        i = np.arange(1, n - 1, dtype=np.int64)
+        tris = np.empty((len(i), 3), dtype=np.int64)
+        tris[:, 0] = indices[0]
+        tris[:, 1] = indices[i]
+        tris[:, 2] = indices[i + 1]
+        return tris
 
     return np.empty((0, 3), dtype=np.int64)
 
@@ -325,48 +362,82 @@ def _build_blendshapes(
     doc: GLTFDocument,
     mesh_def: Dict[str, Any],
     node_def: Dict[str, Any],
-    base_positions: np.ndarray,
-    poly_counts: List[int],
-    poly_connects: List[int],
+    num_verts: int,
     shape_path: str,
     mesh_base_name: str,
     targets: List[Dict[str, Any]],
     scale_factor: float,
 ) -> Optional[str]:
+    """Create a blendShape deformer using direct OpenMaya target delta plugs."""
     target_names_extra = mesh_def.get("extras", {}).get("targetNames", [])
     weights = node_def.get("weights", mesh_def.get("weights", []))
 
     bs_node = cmds.blendShape(shape_path, name=f"{mesh_base_name}_blendShape")[0]
+    sel = om2.MSelectionList()
+    sel.add(bs_node)
+    fn_bs = om2.MFnDependencyNode(sel.getDependNode(0))
+    input_target_plug = fn_bs.findPlug("inputTarget", False).elementByLogicalIndex(0)
+    group_array_plug = input_target_plug.child(0)  # inputTargetGroup
+    weight_array_plug = fn_bs.findPlug("weight", False)
 
+    used_aliases: Set[str] = set()
     for t_idx, target in enumerate(targets):
-        if "POSITION" not in target:
-            continue
-        delta_pos = read_accessor(doc, int(target["POSITION"])).astype(np.float64, copy=False)
-        if scale_factor != 1.0:
-            delta_pos = delta_pos * scale_factor
-        target_pos = base_positions + delta_pos
+        if "POSITION" in target:
+            delta_pos = read_accessor(doc, int(target["POSITION"])).astype(np.float64, copy=False)
+            delta_pos = _fit_vertex_attribute(delta_pos, num_verts, fill=(0.0, 0.0, 0.0))
+            if scale_factor != 1.0:
+                delta_pos = delta_pos * scale_factor
+            if not np.all(np.isfinite(delta_pos)):
+                delta_pos = np.nan_to_num(delta_pos, nan=0.0, posinf=0.0, neginf=0.0)
 
-        t_points = om2.MPointArray(
-            [om2.MPoint(float(p[0]), float(p[1]), float(p[2])) for p in target_pos]
+            nz_mask = np.any(delta_pos != 0.0, axis=1)
+            nz_indices = np.nonzero(nz_mask)[0]
+            if len(nz_indices) > 0:
+                nz_deltas = delta_pos[nz_indices]
+            else:
+                nz_indices = np.array([0], dtype=np.int64)
+                nz_deltas = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+        else:
+            nz_indices = np.array([0], dtype=np.int64)
+            nz_deltas = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+
+        item_plug = (
+            group_array_plug.elementByLogicalIndex(t_idx)
+            .child(0)  # inputTargetItem
+            .elementByLogicalIndex(6000)
         )
-        tmp_fn = om2.MFnMesh()
-        tmp_xf_mobj = tmp_fn.create(t_points, poly_counts, poly_connects)
-        tmp_xf_path = dag_full_path(tmp_xf_mobj)
 
-        t_name = (
-            sanitize_maya_name(str(target_names_extra[t_idx]), f"target_{t_idx}")
+        pt_data = om2.MFnPointArrayData().create(om2.MPointArray(nz_deltas.tolist()))
+        comp = om2.MFnSingleIndexedComponent().create(om2.MFn.kMeshVertComponent)
+        om2.MFnSingleIndexedComponent(comp).addElements(nz_indices.tolist())
+        fn_clist = om2.MFnComponentListData()
+        clist_data = fn_clist.create()
+        fn_clist.add(comp)
+
+        for child_i in range(item_plug.numChildren()):
+            ch = item_plug.child(child_i)
+            ch_name = ch.name()
+            if "inputPointsTarget" in ch_name:
+                ch.setMObject(pt_data)
+            elif "inputComponentsTarget" in ch_name:
+                ch.setMObject(clist_data)
+
+        w_plug = weight_array_plug.elementByLogicalIndex(t_idx)
+        w_plug.setFloat(float(weights[t_idx]) if t_idx < len(weights) else 0.0)
+
+        raw_t_name = (
+            str(target_names_extra[t_idx])
             if t_idx < len(target_names_extra)
             else f"target_{t_idx}"
         )
-        cmds.rename(tmp_xf_path, t_name)
-        # Re-resolve path after rename
-        tmp_xf_path = dag_full_path(tmp_xf_mobj)
-
-        cmds.blendShape(bs_node, edit=True, target=(shape_path, t_idx, tmp_xf_path, 1.0))
-        cmds.delete(tmp_xf_path)
-
-        if t_idx < len(weights):
-            cmds.setAttr(f"{bs_node}.w[{t_idx}]", float(weights[t_idx]))
+        t_alias = sanitize_maya_name(raw_t_name, f"target_{t_idx}")
+        if t_alias in used_aliases:
+            t_alias = f"{t_alias}_{t_idx}"
+        used_aliases.add(t_alias)
+        try:
+            cmds.aliasAttr(t_alias, f"{bs_node}.w[{t_idx}]")
+        except RuntimeError:
+            pass
 
     return bs_node
 
@@ -385,7 +456,9 @@ def _build_line_primitive(
     positions = read_accessor(doc, int(attrs["POSITION"])).astype(np.float64, copy=False)
     if scale_factor != 1.0:
         positions = positions * scale_factor
-    if len(positions) < 2:
+    positions = np.nan_to_num(positions, nan=0.0, posinf=0.0, neginf=0.0)
+    num_verts = len(positions)
+    if num_verts < 2:
         return
 
     if "indices" in prim_def:
@@ -393,28 +466,27 @@ def _build_line_primitive(
             read_accessor(doc, int(prim_def["indices"]), normalize_if_requested=False),
             dtype=np.int64,
         ).reshape(-1)
+        indices = indices[(indices >= 0) & (indices < num_verts)]
     else:
-        indices = np.arange(len(positions), dtype=np.int64)
+        indices = np.arange(num_verts, dtype=np.int64)
 
-    parent_path = dag_full_path(prim_xf_mobj)
+    fn_curve = om2.MFnNurbsCurve()
     if mode == MODE_LINES:
         seg_count = len(indices) // 2
         for i in range(seg_count):
             p0 = positions[indices[2 * i]]
             p1 = positions[indices[2 * i + 1]]
-            crv = cmds.curve(
-                degree=1,
-                point=[tuple(p0.tolist()), tuple(p1.tolist())],
-                name=f"{mesh_base_name}_line_{i}",
-            )
-            cmds.parent(crv, parent_path, relative=True)
+            pts = om2.MPointArray([p0.tolist(), p1.tolist()])
+            c_mobj = fn_curve.createWithEditPoints(pts, 1, om2.MFnNurbsCurve.kOpen, False, False, False, parent=prim_xf_mobj)
+            om2.MFnDagNode(c_mobj).setName(f"{mesh_base_name}_line_{i}Shape")
     else:
-        pts = [tuple(positions[idx].tolist()) for idx in indices]
-        if mode == MODE_LINE_LOOP and len(pts) >= 2:
-            pts.append(pts[0])
-        if len(pts) >= 2:
-            crv = cmds.curve(degree=1, point=pts, name=f"{mesh_base_name}_curve")
-            cmds.parent(crv, parent_path, relative=True)
+        pts_list = [positions[idx].tolist() for idx in indices]
+        if mode == MODE_LINE_LOOP and len(pts_list) >= 2:
+            pts_list.append(pts_list[0])
+        if len(pts_list) >= 2:
+            pts = om2.MPointArray(pts_list)
+            c_mobj = fn_curve.createWithEditPoints(pts, 1, om2.MFnNurbsCurve.kOpen, False, False, False, parent=prim_xf_mobj)
+            om2.MFnDagNode(c_mobj).setName(f"{mesh_base_name}_curveShape")
 
 
 def _build_point_primitive(
@@ -430,6 +502,7 @@ def _build_point_primitive(
     positions = read_accessor(doc, int(attrs["POSITION"])).astype(np.float64, copy=False)
     if scale_factor != 1.0:
         positions = positions * scale_factor
+    positions = np.nan_to_num(positions, nan=0.0, posinf=0.0, neginf=0.0)
     if len(positions) == 0:
         return
 

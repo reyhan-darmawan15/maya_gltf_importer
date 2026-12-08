@@ -50,28 +50,41 @@ def import_gltf(
     effective_scale = resolve_effective_scale(opts.scale_factor, opts.convert_units)
     root_name = os.path.splitext(os.path.basename(doc.source_path))[0]
 
-    scene_res = build_scene_hierarchy(
-        doc=doc,
-        options=opts,
-        effective_scale=effective_scale,
-        root_name=root_name,
-    )
+    prev_undo = cmds.undoInfo(query=True, state=True)
+    is_batch = cmds.about(batch=True)
+    try:
+        if prev_undo:
+            cmds.undoInfo(stateWithoutFlush=False)
+        if not is_batch:
+            cmds.refresh(suspend=True)
 
-    primitives = build_meshes(doc=doc, scene_res=scene_res, options=opts)
+        scene_res = build_scene_hierarchy(
+            doc=doc,
+            options=opts,
+            effective_scale=effective_scale,
+            root_name=root_name,
+        )
 
-    mat_builder = MaterialBuilder(doc=doc, options=opts)
-    mat_builder.build_and_assign(primitives)
+        primitives = build_meshes(doc=doc, scene_res=scene_res, options=opts)
 
-    skin_clusters: List[str] = []
-    if opts.import_skinning:
-        skin_clusters = build_skins(doc=doc, scene_res=scene_res, primitives=primitives)
+        mat_builder = MaterialBuilder(doc=doc, options=opts)
+        mat_builder.build_and_assign(primitives)
 
-    anim_curves: List[str] = []
-    if opts.import_animations:
-        anim_curves = build_animations(doc=doc, scene_res=scene_res, primitives=primitives)
+        skin_clusters: List[str] = []
+        if opts.import_skinning:
+            skin_clusters = build_skins(doc=doc, scene_res=scene_res, primitives=primitives)
 
-    cameras = build_cameras(doc=doc, scene_res=scene_res, options=opts)
-    lights = build_lights(doc=doc, scene_res=scene_res, options=opts)
+        anim_curves: List[str] = []
+        if opts.import_animations:
+            anim_curves = build_animations(doc=doc, scene_res=scene_res, primitives=primitives)
+
+        cameras = build_cameras(doc=doc, scene_res=scene_res, options=opts)
+        lights = build_lights(doc=doc, scene_res=scene_res, options=opts)
+    finally:
+        if not is_batch:
+            cmds.refresh(suspend=False)
+        if prev_undo:
+            cmds.undoInfo(stateWithoutFlush=True)
 
     for warning in doc.warnings:
         cmds.warning(f"[gltf_maya] {warning}")
